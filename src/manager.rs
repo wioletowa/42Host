@@ -6,9 +6,11 @@
 
 use crate::server::{LogLine, Server};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// События от процесса сервера, доставляемые в UI.
 #[derive(Debug, Clone)]
@@ -20,9 +22,14 @@ pub enum ServerEvent {
 
 /// Дескриптор запущенного процесса сервера.
 pub struct ProcessHandle {
-    child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
+    control: mpsc::Sender<ProcessControl>,
+    alive: Arc<AtomicBool>,
     pub pid: u32,
+}
+
+enum ProcessControl {
+    Kill,
 }
 
 impl ProcessHandle {
@@ -47,9 +54,12 @@ impl ProcessHandle {
 
     /// Жёсткое завершение процесса (SIGKILL).
     pub fn kill(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
+        let _ = self.control.send(ProcessControl::Kill);
+    }
+
+    /// Жив ли процесс по данным потока-supervisor.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 }
 
@@ -120,27 +130,84 @@ pub fn spawn_server(
         });
     }
 
-    let child = Arc::new(Mutex::new(child));
+    // Supervisor единолично владеет Child. UI отправляет ему команды через канал,
+    // поэтому главный поток не блокируется на wait() и не работает с сырым PID.
+    let (control_tx, control_rx) = mpsc::channel();
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_wait = alive.clone();
+    let tx_wait = tx.clone();
+    thread::spawn(move || {
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
 
-    // Поток ожидания завершения процесса.
-    {
-        let child = child.clone();
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let status = {
-                let mut guard = child.lock().unwrap();
-                guard.wait()
-            };
-            let code = status.ok().and_then(|s| s.code());
-            let _ = tx.send_blocking(ServerEvent::Exited(code));
-        });
-    }
+            match control_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ProcessControl::Kill) => {
+                    let _ = child.kill();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    break child.wait().ok().and_then(|status| status.code());
+                }
+            }
+        };
+        alive_wait.store(false, Ordering::Release);
+        let _ = tx_wait.send_blocking(ServerEvent::Exited(code));
+    });
 
     let handle = ProcessHandle {
-        child,
         stdin: Arc::new(Mutex::new(stdin)),
+        control: control_tx,
+        alive,
         pid,
     };
 
     Ok((handle, rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    #[test]
+    fn repeated_force_kill_does_not_block() {
+        let mut server = Server::new(
+            "test".into(),
+            std::env::temp_dir(),
+            PathBuf::from("unused.jar"),
+        );
+        server.java_path = PathBuf::from("/bin/sh");
+        server.jvm_args = vec!["-c".into(), "sleep 30".into()];
+
+        for _ in 0..3 {
+            let (handle, rx) = spawn_server(&server).expect("test process must start");
+
+            let started = Instant::now();
+            handle.kill();
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "kill must not wait for the process supervisor"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match rx.try_recv() {
+                    Ok(ServerEvent::Exited(_)) => break,
+                    Ok(ServerEvent::Log(_)) | Err(async_channel::TryRecvError::Empty) => {}
+                    Err(async_channel::TryRecvError::Closed) => {
+                        panic!("event channel closed before Exited")
+                    }
+                }
+                assert!(Instant::now() < deadline, "process did not exit after kill");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!handle.is_alive());
+        }
+    }
 }

@@ -17,6 +17,17 @@ pub fn build_application() -> adw::Application {
 
     let win_cell: Rc<RefCell<Option<AppWindow>>> = Rc::new(RefCell::new(None));
 
+    // При завершении приложения (закрытие окна или app.quit) останавливаем
+    // все запущенные серверы, чтобы они не оставались работать в фоне.
+    {
+        let win_cell = win_cell.clone();
+        app.connect_shutdown(move |_| {
+            if let Some(w) = win_cell.borrow().as_ref() {
+                w.shutdown_servers();
+            }
+        });
+    }
+
     app.connect_activate(move |app| {
         // §12.1 — проверка, что мы действительно на Wayland.
         if !is_wayland() {

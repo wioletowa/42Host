@@ -1,7 +1,7 @@
 //! Главное окно: боковое меню, панель сервера, управление процессами (§5, §6, §8).
 
 use crate::config::{self, AppConfig};
-use crate::manager::{self, ServerEvent};
+use crate::manager::{self, ProcessHandle, ServerEvent};
 use crate::server::{Server, ServerStatus};
 use crate::sidebar_row::SidebarRow;
 use crate::state::AppState;
@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Inner {
     app: adw::Application,
@@ -207,6 +207,40 @@ impl AppWindow {
         match st.runtime(&id).and_then(|r| r.handle.as_ref()) {
             Some(h) => h.send_command(cmd),
             None => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "сервер не запущен")),
+        }
+    }
+
+    /// Остановить все запущенные серверы при выходе из приложения (§8).
+    /// Всем сразу шлём `stop`, ждём корректного завершения до таймаута,
+    /// затем принудительно убиваем тех, кто не успел. Блокирует поток —
+    /// вызывается на сигнале `shutdown`, когда окно уже закрыто.
+    pub fn shutdown_servers(&self) {
+        let st = self.0.state.borrow();
+        let handles: Vec<&ProcessHandle> = st
+            .runtimes
+            .values()
+            .filter(|rt| rt.status.is_active())
+            .filter_map(|rt| rt.handle.as_ref())
+            .collect();
+        if handles.is_empty() {
+            return;
+        }
+        for h in &handles {
+            let _ = h.stop_soft();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if handles.iter().all(|h| !h.is_alive()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for h in &handles {
+            h.kill();
+        }
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < kill_deadline && handles.iter().any(|h| h.is_alive()) {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -465,6 +499,14 @@ impl AppWindow {
             });
         }
 
+        // Кнопка открытия папки плагинов в файловом менеджере.
+        {
+            let aw = self.clone();
+            self.0.sv.plugins.open_folder_btn.connect_clicked(move |_| {
+                plugins::open_plugins_folder(&aw);
+            });
+        }
+
         // Drag-and-drop .jar в плагины (§10).
         {
             let aw = self.clone();
@@ -656,6 +698,17 @@ impl AppWindow {
 
     fn do_spawn(&self, server: &Server) {
         let id = server.id.clone();
+        if self
+            .0
+            .state
+            .borrow()
+            .runtime(&id)
+            .and_then(|rt| rt.handle.as_ref())
+            .is_some_and(ProcessHandle::is_alive)
+        {
+            ui::toast(&self.0.toasts, "Сервер уже запущен или останавливается");
+            return;
+        }
         let (handle, rx) = match manager::spawn_server(server) {
             Ok(v) => v,
             Err(e) => {
@@ -663,11 +716,13 @@ impl AppWindow {
                 return;
             }
         };
+        let pid = handle.pid;
         {
             let mut st = self.0.state.borrow_mut();
             let rt = st.runtime_mut(&id);
             rt.status = ServerStatus::Starting;
             rt.handle = Some(handle);
+            rt.restart_requested = false;
             rt.started_at = Some(Instant::now());
             rt.console.clear();
         }
@@ -676,13 +731,22 @@ impl AppWindow {
         }
         self.refresh_controls();
         self.0.sv.console.clear();
-        self.pump_events(id, rx);
+        self.pump_events(id, pid, rx);
     }
 
-    fn pump_events(&self, id: String, rx: async_channel::Receiver<ServerEvent>) {
+    fn pump_events(&self, id: String, pid: u32, rx: async_channel::Receiver<ServerEvent>) {
         let aw = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(ev) = rx.recv().await {
+                let is_current_process =
+                    aw.0.state
+                        .borrow()
+                        .runtime(&id)
+                        .and_then(|rt| rt.handle.as_ref())
+                        .is_some_and(|handle| handle.pid == pid);
+                if !is_current_process {
+                    break;
+                }
                 match ev {
                     ServerEvent::Log(line) => {
                         let max = aw.0.state.borrow().config.console_buffer_max;
@@ -705,16 +769,23 @@ impl AppWindow {
                         } else {
                             ServerStatus::Crashed
                         };
-                        {
+                        let restart_requested = {
                             let mut st = aw.0.state.borrow_mut();
                             let rt = st.runtime_mut(&id);
                             rt.status = status;
                             rt.handle = None;
                             rt.started_at = None;
-                        }
+                            std::mem::take(&mut rt.restart_requested)
+                        };
                         aw.set_status(&id, status);
                         if aw.0.state.borrow().selected.as_deref() == Some(id.as_str()) {
                             aw.refresh_controls();
+                        }
+                        if restart_requested {
+                            if let Some(server) = aw.0.state.borrow().server(&id).cloned() {
+                                aw.do_spawn(&server);
+                            }
+                            break;
                         }
                         // Автоперезапуск при краше (§8.4).
                         let cfg = aw.0.state.borrow().config.clone();
@@ -768,11 +839,17 @@ impl AppWindow {
     }
 
     fn restart_current(&self) {
-        let st = self.0.state.borrow();
-        let Some(id) = st.selected.clone() else { return };
+        let mut st = self.0.state.borrow_mut();
+        let Some(id) = st.selected.clone() else {
+            return;
+        };
         let server = st.server(&id).cloned();
-        let was_running = st.runtime(&id).map(|r| r.status.is_active()).unwrap_or(false);
-        if let Some(rt) = st.runtime(&id) {
+        let was_running = st
+            .runtime(&id)
+            .map(|r| r.status.is_active())
+            .unwrap_or(false);
+        if let Some(rt) = st.runtimes.get_mut(&id) {
+            rt.restart_requested = was_running;
             if let Some(h) = &rt.handle {
                 let _ = h.stop_soft();
             }
@@ -783,24 +860,18 @@ impl AppWindow {
             self.do_spawn(&server);
             return;
         }
-        // Подождать выхода процесса, затем запустить снова.
+        // Если мягкая остановка зависла, принудительно завершаем старый процесс.
+        // Новый процесс запустит обработчик Exited только после фактического выхода.
         let aw = self.clone();
         glib::timeout_add_seconds_local_once(5, move || {
-            let active = aw
-                .0
-                .state
-                .borrow()
-                .runtime(&server.id)
-                .map(|r| r.status.is_active())
-                .unwrap_or(false);
-            if active {
-                if let Some(rt) = aw.0.state.borrow().runtime(&server.id) {
+            let st = aw.0.state.borrow();
+            if let Some(rt) = st.runtime(&server.id) {
+                if rt.restart_requested {
                     if let Some(h) = &rt.handle {
                         h.kill();
                     }
                 }
             }
-            aw.do_spawn(&server);
         });
     }
 

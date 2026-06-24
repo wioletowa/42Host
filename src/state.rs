@@ -11,6 +11,7 @@ use std::time::Instant;
 pub struct Runtime {
     pub status: ServerStatus,
     pub handle: Option<ProcessHandle>,
+    pub restart_requested: bool,
     pub started_at: Option<Instant>,
     pub last_sample: Sample,
     pub console: VecDeque<LogLine>,
@@ -21,6 +22,7 @@ impl Default for Runtime {
         Self {
             status: ServerStatus::Stopped,
             handle: None,
+            restart_requested: false,
             started_at: None,
             last_sample: Sample::default(),
             console: VecDeque::new(),

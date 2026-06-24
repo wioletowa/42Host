@@ -11,6 +11,7 @@ pub struct PluginsWidgets {
     pub stack: gtk::Stack,
     pub grid: gtk::FlowBox,
     pub status: adw::StatusPage,
+    pub open_folder_btn: gtk::Button,
 }
 
 pub fn build() -> PluginsWidgets {
@@ -41,11 +42,29 @@ pub fn build() -> PluginsWidgets {
     stack.add_named(&status, Some("empty"));
     stack.add_named(&scrolled, Some("list"));
 
+    // Верхняя панель: кнопка открытия папки плагинов в файловом менеджере.
+    let btn_content = adw::ButtonContent::new();
+    btn_content.set_icon_name("folder-open-symbolic");
+    btn_content.set_label("Открыть папку");
+    let open_folder_btn = gtk::Button::new();
+    open_folder_btn.set_child(Some(&btn_content));
+    open_folder_btn.set_tooltip_text(Some("Открыть папку с плагинами"));
+    open_folder_btn.add_css_class("flat");
+    open_folder_btn.set_halign(gtk::Align::End);
+    open_folder_btn.set_hexpand(true);
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.set_margin_top(12);
+    toolbar.set_margin_start(12);
+    toolbar.set_margin_end(12);
+    toolbar.append(&open_folder_btn);
+
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.set_vexpand(true);
+    root.append(&toolbar);
     root.append(&stack);
 
-    PluginsWidgets { root, stack, grid, status }
+    PluginsWidgets { root, stack, grid, status, open_folder_btn }
 }
 
 fn display_name(file: &str) -> String {
@@ -54,14 +73,6 @@ fn display_name(file: &str) -> String {
 
 fn is_disabled(file: &str) -> bool {
     file.ends_with(".disabled")
-}
-
-/// Базовое имя плагина без расширения, в нижнем регистре —
-/// так называется папка его конфига: `Nullsleep.jar` -> `nullsleep` (§6.2.2).
-fn config_folder_name(file: &str) -> String {
-    file.trim_end_matches(".disabled")
-        .trim_end_matches(".jar")
-        .to_lowercase()
 }
 
 pub fn scan(dir: &Path) -> Vec<PathBuf> {
@@ -103,12 +114,12 @@ pub fn refresh(aw: &AppWindow) {
 
     for path in plugins {
         let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        pw.grid.append(&build_card(aw, &dir, &path, &file));
+        pw.grid.append(&build_card(aw, &path, &file));
     }
 }
 
 /// Карточка плагина в сетке.
-fn build_card(aw: &AppWindow, plugins_dir: &Path, path: &Path, file: &str) -> gtk::FlowBoxChild {
+fn build_card(aw: &AppWindow, path: &Path, file: &str) -> gtk::FlowBoxChild {
     let disabled = is_disabled(file);
 
     let icon = gtk::Image::from_icon_name("application-x-java-archive-symbolic");
@@ -157,17 +168,6 @@ fn build_card(aw: &AppWindow, plugins_dir: &Path, path: &Path, file: &str) -> gt
         });
     }
 
-    let cfg_btn = gtk::Button::from_icon_name("utilities-terminal-symbolic");
-    cfg_btn.set_tooltip_text(Some("Открыть папку конфига в терминале"));
-    cfg_btn.set_valign(gtk::Align::Center);
-    cfg_btn.add_css_class("flat");
-    {
-        let aw = aw.clone();
-        let dir = plugins_dir.to_path_buf();
-        let folder = config_folder_name(file);
-        cfg_btn.connect_clicked(move |_| open_config(&aw, &dir, &folder));
-    }
-
     let del_btn = gtk::Button::from_icon_name("user-trash-symbolic");
     del_btn.set_tooltip_text(Some("Удалить"));
     del_btn.set_valign(gtk::Align::Center);
@@ -203,7 +203,6 @@ fn build_card(aw: &AppWindow, plugins_dir: &Path, path: &Path, file: &str) -> gt
     actions.set_halign(gtk::Align::Center);
     actions.set_margin_bottom(8);
     actions.append(&toggle);
-    actions.append(&cfg_btn);
     actions.append(&del_btn);
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -220,18 +219,16 @@ fn build_card(aw: &AppWindow, plugins_dir: &Path, path: &Path, file: &str) -> gt
     child
 }
 
-/// Открыть папку конфига плагина в терминале (§6.2.2).
-fn open_config(aw: &AppWindow, plugins_dir: &Path, folder_name: &str) {
-    let dir = plugins_dir.join(folder_name);
-    if dir.is_dir() {
-        if let Err(e) = crate::external::open_terminal_at(&aw.config(), &dir) {
-            ui::toast(&aw.toasts(), &format!("Не удалось открыть терминал: {e}"));
-        }
-    } else {
-        ui::toast(
-            &aw.toasts(),
-            &format!("Папка конфига «{folder_name}» не найдена (запустите сервер хотя бы раз)"),
-        );
+/// Открыть папку с плагинами выбранного сервера в Nautilus.
+pub fn open_plugins_folder(aw: &AppWindow) {
+    let Some(server) = aw.current_server() else {
+        ui::toast(&aw.toasts(), "Сервер не выбран");
+        return;
+    };
+    let dir = server.plugins_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = crate::external::open_in_nautilus(&dir) {
+        ui::toast(&aw.toasts(), &format!("Не удалось открыть папку: {e}"));
     }
 }
 

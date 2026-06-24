@@ -33,27 +33,10 @@ pub fn open_in_editor(cfg: &AppConfig, target: &Path) -> std::io::Result<()> {
     cmd.spawn().map(|_| ())
 }
 
-/// Открыть терминал с рабочим каталогом `dir` (для конфигов плагинов, §6.2.2).
-pub fn open_terminal_at(cfg: &AppConfig, dir: &Path) -> std::io::Result<()> {
-    let term = if cfg.terminal.trim().is_empty() { "kitty" } else { cfg.terminal.trim() };
-    let mut cmd = Command::new(term);
-    // Большинство терминалов наследуют cwd; для надёжности задаём явно.
-    cmd.current_dir(dir);
-    match term {
-        "kitty" => {
-            cmd.arg("--working-directory").arg(dir);
-        }
-        "gnome-terminal" => {
-            cmd.arg("--working-directory").arg(dir);
-        }
-        "foot" => {
-            cmd.arg("--working-directory").arg(dir);
-        }
-        "alacritty" => {
-            cmd.arg("--working-directory").arg(dir);
-        }
-        _ => {}
-    }
+/// Открыть путь в Nautilus (GNOME Files).
+pub fn open_in_nautilus(target: &Path) -> std::io::Result<()> {
+    let mut cmd = Command::new("nautilus");
+    cmd.arg(target);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     detach(&mut cmd);
     cmd.spawn().map(|_| ())
